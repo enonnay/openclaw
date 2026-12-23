@@ -31,14 +31,24 @@ function terminal(descriptor: "stdin" | "stdout" | "none") {
     });
   }
   const cancelCustodyWatchdog = vi.fn(async () => {});
+  const requestBounds = new Map<symbol, number>();
   const watchdog = vi
     .spyOn(loopExit, "armGatewayShutdownHardExitWatchdog")
-    .mockImplementation((ms) => ({
-      reportPending: () => {},
-      cancel: ms === 15_000 ? cancelCustodyWatchdog : async () => {},
-    }));
+    .mockImplementation((ms) => {
+      if (ms === 15_000) {
+        return { reportPending: () => {}, cancel: cancelCustodyWatchdog };
+      }
+      const id = Symbol("request watchdog");
+      requestBounds.set(id, ms);
+      return {
+        reportPending: () => {},
+        cancel: async () => {
+          requestBounds.delete(id);
+        },
+      };
+    });
   restores.push(() => watchdog.mockRestore());
-  return cancelCustodyWatchdog;
+  return Object.assign(cancelCustodyWatchdog, { requestBounds });
 }
 
 function update(staged: boolean) {
@@ -77,6 +87,7 @@ posix.each([
   { staged: true, tty: "stdout", signal: "SIGINT", code: null },
   { staged: false, tty: "stdin", signal: "SIGTERM", code: 17 },
   { staged: false, tty: "stdout", signal: "SIGHUP", code: 0 },
+  { staged: true, tty: "stdin", signal: "SIGQUIT", code: 0 },
 ] as const)(
   "keeps the foreground terminal through launcher exit ($signal, handoff=$staged)",
   async ({ staged, tty, signal, code }) => {
@@ -97,7 +108,9 @@ posix.each([
           expect(cancelCustodyWatchdog).toHaveBeenCalledOnce();
           expect(f.requestSettledExitWatchdog).not.toHaveBeenCalled();
           captureSignal(signal)();
-          expect(child.kill).toHaveBeenCalledExactlyOnceWith(signal);
+          expect(child.kill).toHaveBeenCalledExactlyOnceWith(
+            signal === "SIGQUIT" ? "SIGTERM" : signal,
+          );
           close(child, code, code === null ? signal : null);
           await expect(exited).resolves.toBe(code ?? 130);
           expect(f.requestSettledExitWatchdog).toHaveBeenCalledOnce();
@@ -139,6 +152,7 @@ posix.each([
 
 posix("forwards Stop once while observing the readiness of a standalone update", async () => {
   terminal("stdout");
+  const previous = new Set(process.listeners("SIGTERM"));
   const child = update(false);
   const entered = createDeferred();
   const readiness = createDeferred<{ healthz: number; readyz: number }>();
@@ -151,7 +165,11 @@ posix("forwards Stop once while observing the readiness of a standalone update",
       try {
         captureSignal("SIGUSR2")();
         await withTimeout(entered.promise, 5_000);
-        captureSignal("SIGTERM")();
+        const added = process.listeners("SIGTERM").filter((listener) => !previous.has(listener));
+        expect(added.length).toBeGreaterThan(1);
+        for (const listener of added) {
+          listener("SIGTERM");
+        }
         await setImmediate();
         expect(child.kill).toHaveBeenCalledExactlyOnceWith("SIGTERM");
         close(child, 0);
@@ -181,35 +199,6 @@ posix("reports a launcher that exits before readiness as a failed handoff", asyn
     { lockPort: 18789 },
   );
 });
-
-posix(
-  "stops the new launcher rather than retaining it if final resource cleanup fails",
-  async () => {
-    terminal("stdout");
-    const child = update(false);
-    f.waitForGatewayHttpReadiness.mockResolvedValueOnce({ healthz: 200, readyz: 200 });
-    await f.withRunningGateway(
-      async ({ captureSignal, exited }) => {
-        try {
-          captureSignal("SIGUSR2")();
-          await expect(withTimeout(exited, 5_000)).resolves.toBe(1);
-          expect(child.ref).toHaveBeenCalledOnce();
-          expect(child.unref).toHaveBeenCalledOnce();
-          expect(child.kill).toHaveBeenCalledExactlyOnceWith("SIGTERM");
-        } finally {
-          close(child, 0);
-        }
-      },
-      true,
-      {
-        lockPort: 18789,
-        onProcessResourcesSettled: () => {
-          throw new Error("fixture cleanup failed");
-        },
-      },
-    );
-  },
-);
 
 posix("references the launcher before retiring the old lifetime and watchdog", async () => {
   const undoCustody = terminal("stdout");
@@ -279,7 +268,7 @@ posix.each([false, true])(
 );
 
 posix("joins a stopped launcher even after readiness while the old logs flush", async () => {
-  terminal("stdout");
+  const cancelOldDeadline = terminal("stdout");
   const child = update(false);
   const entered = createDeferred();
   const flush = createDeferred();
@@ -301,6 +290,7 @@ posix("joins a stopped launcher even after readiness while the old logs flush", 
         expect(child.kill).toHaveBeenCalledExactlyOnceWith("SIGINT");
         flush.resolve();
         await setImmediate();
+        expect(cancelOldDeadline).toHaveBeenCalledOnce();
         expect(runtime.exit).not.toHaveBeenCalled();
         close(child, 0);
         await expect(exited).resolves.toBe(0);
@@ -314,26 +304,47 @@ posix("joins a stopped launcher even after readiness while the old logs flush", 
   );
 });
 
-posix(
-  "does not report success if retained old resources require stopping the launcher",
-  async () => {
-    terminal("stdout");
+posix.each(["cleanup error", "retained state"] as const)(
+  "keeps the terminal until the launcher stops after %s",
+  async (failure) => {
+    const cancelOldDeadline = terminal("stdout");
     const child = update(false);
-    const settled = vi.fn();
-    const drain = vi
-      .spyOn(sharedState, "drainGlobalSingletonLifecycleState")
-      .mockRejectedValueOnce(
-        new GatewayShutdownCleanupRetainedError([new Error("fixture retained state")]),
-      );
-    restores.push(() => drain.mockRestore());
+    const stopped = createDeferred();
+    child.kill.mockImplementation((signal) => {
+      if (signal === "SIGTERM") {
+        stopped.resolve();
+      }
+      return true;
+    });
+    if (failure === "retained state") {
+      const drain = vi
+        .spyOn(sharedState, "drainGlobalSingletonLifecycleState")
+        .mockRejectedValueOnce(
+          new GatewayShutdownCleanupRetainedError([new Error("fixture retained state")]),
+        );
+      restores.push(() => drain.mockRestore());
+    }
+    const settled = vi.fn(() => {
+      if (failure === "cleanup error") {
+        throw new Error("fixture cleanup failed");
+      }
+    });
     f.waitForGatewayHttpReadiness.mockResolvedValueOnce({ healthz: 200, readyz: 200 });
     await f.withRunningGateway(
-      async ({ captureSignal, exited }) => {
+      async ({ captureSignal, runtime, exited }) => {
         try {
           captureSignal("SIGUSR2")();
-          await expect(withTimeout(exited, 5_000)).resolves.toBe(1);
-          expect(settled).toHaveBeenCalledWith("retained");
+          await withTimeout(stopped.promise, 5_000);
+          await setImmediate();
+          expect(settled).toHaveBeenCalledWith(
+            failure === "retained state" ? "retained" : "drained",
+          );
           expect(child.kill).toHaveBeenCalledExactlyOnceWith("SIGTERM");
+          expect(cancelOldDeadline).toHaveBeenCalledOnce();
+          expect(child.unref).not.toHaveBeenCalled();
+          expect(runtime.exit).not.toHaveBeenCalled();
+          close(child, 17);
+          await expect(exited).resolves.toBe(1);
         } finally {
           close(child, 0);
         }
@@ -343,3 +354,41 @@ posix(
     );
   },
 );
+
+posix("retires the old request deadline only after an overrun flush really settles", async () => {
+  const { requestBounds } = terminal("stdout");
+  const child = update(false);
+  const flush = createDeferred();
+  const stopped = createDeferred();
+  child.kill.mockImplementation(() => {
+    stopped.resolve();
+    return true;
+  });
+  const logs = vi.spyOn(loopExit, "flushGatewayLogsBeforeExit");
+  restores.push(() => logs.mockRestore());
+  f.waitForGatewayHttpReadiness.mockImplementationOnce(async () => {
+    logs.mockImplementationOnce(() => flush.promise);
+    return { healthz: 200, readyz: 200 };
+  });
+  await f.withRunningGateway(
+    async ({ captureSignal, runtime, exited }) => {
+      try {
+        captureSignal("SIGUSR2")();
+        await withTimeout(stopped.promise, 7_000);
+        expect(child.kill).toHaveBeenCalledExactlyOnceWith("SIGTERM");
+        expect(requestBounds.size).toBeGreaterThan(0);
+        flush.resolve();
+        await setImmediate();
+        expect(requestBounds.size).toBe(0);
+        expect(runtime.exit).not.toHaveBeenCalled();
+        close(child, 0);
+        await expect(exited).resolves.toBe(1);
+      } finally {
+        flush.resolve();
+        close(child, 0);
+      }
+    },
+    true,
+    { lockPort: 18789 },
+  );
+});

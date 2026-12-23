@@ -1,4 +1,3 @@
-import type { ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import * as restartTrace from "../../gateway/restart-trace.js";
@@ -18,7 +17,6 @@ import type { GatewayDrainReason } from "../../process/gateway-work-admission.js
 import { runWithProcessCleanupBudget } from "../../process/supervisor/cleanup-budget.js";
 import { drainGlobalSingletonLifecycleState } from "../../shared/global-singleton.js";
 import { releaseOpenClawStateDatabaseCustody } from "../../state/openclaw-state-db-cache.js";
-import { followForegroundUpdateLauncher } from "../../update/foreground-launcher-terminal.js";
 import { shouldPreserveGatewayProcessArgv } from "../gateway-run-argv.js";
 import { handOffGatewayStartupSignals, registerSignalExitOwner } from "../signal-exit-barrier.js";
 import { measureGatewayBootstrapStep } from "../startup-trace.js";
@@ -100,8 +98,6 @@ export async function runGatewayLoop(params: GatewayRunLoopParams): Promise<numb
   let activeRestartRequest: GatewayRunSignalRequest | null = null;
   const updateSuccessor = new GatewayUpdateSuccessor(gatewayLog, eagerLifecycleRuntime);
   let foregroundUpdateClosed = false;
-  let foregroundLauncher: ChildProcess | undefined;
-  let foregroundTerminal: ReturnType<typeof followForegroundUpdateLauncher> | undefined;
   let forceActiveRestartExit: (() => void) | null = null;
   let installationReplacement: GatewayInstallationReplacement | undefined;
   let pendingRestartCompletion: GatewayBootLifecycleCompletion | undefined;
@@ -154,12 +150,7 @@ export async function runGatewayLoop(params: GatewayRunLoopParams): Promise<numb
           : pendingRestartCompletion,
       );
     }
-    if (terminalExitCode === undefined) {
-      terminalExitCode = code;
-      if (code === 0 && foregroundLauncher && !updateSuccessor.stopRequested) {
-        foregroundTerminal = followForegroundUpdateLauncher(foregroundLauncher);
-      }
-    }
+    terminalExitCode ??= code;
     restartResolver?.();
   };
   const { finishLoopAfterCleanup, handleHostedStopAfterServerClose } = createGatewayRunTerminal({
@@ -171,7 +162,8 @@ export async function runGatewayLoop(params: GatewayRunLoopParams): Promise<numb
     getRequest,
     isForcedExitStarted: () => forcedExitStarted,
     isForegroundUpdateClosed: () =>
-      foregroundUpdateClosed || (foregroundLauncher !== undefined && updateSuccessor.stopRequested),
+      foregroundUpdateClosed ||
+      (updateSuccessor.terminalExit !== undefined && updateSuccessor.stopRequested),
     getTerminalHostedStop: () => terminalHostedStop,
     setTerminalHostedStop: (owner) => {
       terminalHostedStop = owner;
@@ -498,10 +490,8 @@ export async function runGatewayLoop(params: GatewayRunLoopParams): Promise<numb
       ? eagerLifecycleRuntime.respawnGatewayProcessForUpdate(respawnOptions)
       : eagerLifecycleRuntime.restartGatewayProcessWithFreshPid(respawnOptions);
     if (respawn.mode === "spawned") {
-      if (ownsUpdateTerminal) {
-        foregroundLauncher = respawn.child;
-      }
       const accepted = await updateSuccessor.observeReadiness(respawn.child, {
+        ownsTerminal: ownsUpdateTerminal,
         port: params.lockPort,
         host: params.healthHost,
         config: params.healthConfig,
@@ -934,7 +924,7 @@ export async function runGatewayLoop(params: GatewayRunLoopParams): Promise<numb
       updateSuccessor.handleSignal(
         { action, signal, restartIntent },
         foregroundUpdateClosed ||
-          foregroundLauncher !== undefined ||
+          updateSuccessor.terminalExit !== undefined ||
           getRequest()?.foregroundUpdate,
         {
           beforeWait: () => {
@@ -953,7 +943,7 @@ export async function runGatewayLoop(params: GatewayRunLoopParams): Promise<numb
         },
       ) ||
       foregroundUpdateClosed ||
-      foregroundLauncher !== undefined
+      updateSuccessor.terminalExit !== undefined
     ) {
       return;
     }
@@ -1060,7 +1050,8 @@ export async function runGatewayLoop(params: GatewayRunLoopParams): Promise<numb
     getIteration: () => startupOperations,
     isTerminal: () => terminalExitCode !== undefined,
     isForcedExitStarted: () => forcedExitStarted,
-    isForegroundUpdateClosed: () => foregroundUpdateClosed || foregroundLauncher !== undefined,
+    isForegroundUpdateClosed: () =>
+      foregroundUpdateClosed || updateSuccessor.terminalExit !== undefined,
     getRequest,
     isRuntimeResetPending: () => runtimeResetPending,
     isShuttingDown: () => shuttingDown,
@@ -1284,6 +1275,7 @@ export async function runGatewayLoop(params: GatewayRunLoopParams): Promise<numb
         : drainGlobalSingletonLifecycleState("shared-state"),
     releaseLock: releaseLockIfHeld,
     clearStartupWatchdog: startupWatchdog.clear,
+    joinsForegroundLauncher: updateSuccessor.terminalExit !== undefined,
     clearRequestWatchdogs: () => {
       for (const clear of requestWatchdogs) {
         clear();
@@ -1294,5 +1286,5 @@ export async function runGatewayLoop(params: GatewayRunLoopParams): Promise<numb
     onSettled: (outcome) => params.onProcessResourcesSettled?.(outcome),
   });
   const code = terminalExitCode === 0 ? hostExitCode : (terminalExitCode ?? 0);
-  return cleanup.finish(code, failures, loopFailure, foregroundTerminal);
+  return cleanup.finish(code, failures, loopFailure, updateSuccessor);
 }

@@ -7,11 +7,13 @@ import type { ForegroundUpdateStop } from "../../infra/update-managed-service-ha
 import type { SubsystemLogger } from "../../logging/subsystem.js";
 import { createDeferredCore } from "../../shared/deferred.js";
 import { DEFAULT_RESTART_HEALTH_DELAY_MS } from "../daemon-cli/restart-health.constants.js";
+import { resolveSubprocessExitCode } from "../subprocess-exit-code.js";
 import { sameManagedUpdateOwner, type GatewayRunSignalRequest } from "./run-loop-request.js";
 
 export class GatewayUpdateSuccessor {
   private child: ChildProcess | true | null = null;
-  private closed: Promise<void> | undefined;
+  private closed?: Promise<number>;
+  terminalExit?: Promise<number>;
   private foregroundStop?: {
     owner: ForegroundUpdateStop;
     confirmed: ReturnType<typeof createDeferredCore<void>>;
@@ -57,13 +59,14 @@ export class GatewayUpdateSuccessor {
     }
     this.child = child;
     if (child !== true) {
-      if (child.exitCode !== null || child.signalCode !== null) {
-        this.closed = Promise.resolve();
-      } else {
-        const { promise, resolve } = Promise.withResolvers<void>();
-        child.once("close", resolve);
-        this.closed = promise;
-      }
+      this.closed =
+        child.exitCode !== null || child.signalCode !== null
+          ? Promise.resolve(resolveSubprocessExitCode(child.exitCode, child.signalCode))
+          : new Promise<number>((resolve) => {
+              child.once("close", (code, signal) =>
+                resolve(resolveSubprocessExitCode(code, signal)),
+              );
+            });
     }
   }
 
@@ -74,9 +77,27 @@ export class GatewayUpdateSuccessor {
       host?: string;
       config?: OpenClawConfig;
       beforeWait: () => void;
+      ownsTerminal?: boolean;
     },
   ): Promise<boolean> {
     this.commit(child);
+    if (params.ownsTerminal) {
+      this.terminalExit = this.closed;
+      if (this.running) {
+        child.ref();
+        const signals = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"] as const;
+        const stop = (signal: (typeof signals)[number]) =>
+          this.stop(signal === "SIGQUIT" ? "SIGTERM" : signal);
+        for (const signal of signals) {
+          process.on(signal, stop);
+        }
+        child.once("close", () => {
+          for (const signal of signals) {
+            process.off(signal, stop);
+          }
+        });
+      }
+    }
     if (child.exitCode !== null || child.signalCode !== null || params.port === undefined) {
       return false;
     }
@@ -115,7 +136,7 @@ export class GatewayUpdateSuccessor {
     }
   }
 
-  stop(signal: "SIGINT" | "SIGTERM"): void {
+  stop(signal: "SIGINT" | "SIGTERM" | "SIGHUP"): void {
     if (!this.stopRequested) {
       this.stopRequested = true;
       this.logger.info(`received ${signal}; stopping after foreground update settlement`);
@@ -292,7 +313,7 @@ export class GatewayUpdateSuccessor {
     if (exitCode !== code) {
       this.logger.error("fresh Gateway stopped before handoff completed; check its startup logs");
     }
-    if (this.stopRequested || exitCode !== 0) {
+    if (!this.terminalExit && (this.stopRequested || exitCode !== 0)) {
       await this.closed;
     }
     await exitProcess(exitCode);
